@@ -51,6 +51,7 @@ class AgentRunOutput:
     total_tokens: int
     latency_ms: float
     dry_run: bool
+    error_message: str = ""
 
 
 def _extract_tokens(response: Any) -> tuple[int, int]:
@@ -246,6 +247,7 @@ class IssueTriageAgent:
             total_tokens=input_tokens + output_tokens,
             latency_ms=round(total_latency_ms, 2),
             dry_run=self.settings.dry_run,
+            error_message=error_message,
         )
 
     def _build_validated_result(self, issue_number: int, status: str) -> TriageResult:

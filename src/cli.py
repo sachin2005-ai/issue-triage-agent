@@ -9,12 +9,23 @@ from src.agent import IssueTriageAgent
 from src.config import load_settings
 from src.db import TriageDatabase
 from src.github_client import GitHubClient
+from src.security import redact_secrets
+
+
+def _format_short_error(error_message: str, max_chars: int = 240) -> str:
+    """Return a single-line, redacted, shortened error message for CLI display."""
+    cleaned = " ".join(redact_secrets(error_message).split())
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 3] + "..."
+    return cleaned
 
 
 def _print_result(output) -> None:
     res = output.result
     print(f"\n--- Issue #{res.issue_number} (Run #{output.run_id}) ---")
     print(f"Status:       {res.status} (dry_run={output.dry_run}, needs_human_review={res.needs_human_review})")
+    if output.error_message:
+        print(f"Error:        {_format_short_error(output.error_message)}")
     print(f"Labels:       {', '.join(res.labels)}")
     print(f"Priority:     {res.priority.value}")
     if res.duplicate_of is not None:

@@ -242,3 +242,28 @@ class TestIssueTriageAgent:
         assert all(c["success"] is False for c in calls)
         # Zero HTTP calls should have been sent (not even for .env or post_comment).
         session.request.assert_not_called()
+
+    def test_error_message_is_returned_and_printed_redacted(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.cli import _print_result
+
+        gh = _mock_github()
+        db = TriageDatabase(tmp_path / "error.db")
+        fake_genai = MagicMock()
+        fake_genai.models.generate_content.side_effect = RuntimeError(
+            "503 UNAVAILABLE with key AIzaFakeSecretKey1234567890123456"
+        )
+
+        agent = IssueTriageAgent(_settings(), gh, db, genai_client=fake_genai)
+        out = agent.triage_issue(1)
+
+        assert out.result.status == "error"
+        assert "503 UNAVAILABLE" in out.error_message
+        assert "AIzaFakeSecretKey" not in out.error_message
+
+        _print_result(out)
+        printed = capsys.readouterr().out
+        assert "Error:" in printed
+        assert "503 UNAVAILABLE" in printed
+        assert "AIzaFakeSecretKey" not in printed
