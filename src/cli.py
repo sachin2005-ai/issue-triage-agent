@@ -31,7 +31,11 @@ def _print_result(output) -> None:
     if res.duplicate_of is not None:
         print(f"Duplicate of: #{res.duplicate_of}")
     if res.rationale:
-        print(f"Rationale:    {res.rationale}")
+        print(f"Rationale:    {_format_short_error(res.rationale, max_chars=240)}")
+    elif output.model_summary:
+        print(f"Reason:       {_format_short_error(output.model_summary, max_chars=240)}")
+    if output.model_summary and output.model_summary != res.rationale:
+        print(f"Model note:   {_format_short_error(output.model_summary, max_chars=240)}")
     if res.draft_comment:
         print(f"Draft reply:\n  {res.draft_comment.replace(chr(10), chr(10) + '  ')}")
     print(

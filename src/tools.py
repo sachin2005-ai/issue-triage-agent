@@ -166,6 +166,24 @@ def build_gemini_tools() -> list[types.Tool]:
     return [types.Tool(function_declarations=declarations)]
 
 
+def _format_validation_errors(exc: ValidationError) -> tuple[str, list[dict[str, Any]]]:
+    """Turn a Pydantic ValidationError into plain text + JSON-safe error dicts."""
+    safe_details: list[dict[str, Any]] = []
+    summary_parts: list[str] = []
+    for err in exc.errors(include_url=False):
+        loc_text = ".".join(str(part) for part in err.get("loc", ())) or "input"
+        msg_text = redact_secrets(str(err.get("msg", "Invalid value")))
+        safe_details.append(
+            {
+                "loc": loc_text,
+                "msg": msg_text,
+                "type": str(err.get("type", "validation_error")),
+            }
+        )
+        summary_parts.append(f"{loc_text}: {msg_text}")
+    return "; ".join(summary_parts), safe_details
+
+
 class ToolExecutor:
     """Executes only the 8 allowlisted tools with strict validation and safety gates.
 
@@ -208,11 +226,12 @@ class ToolExecutor:
         try:
             validated = schema.model_validate(raw_args or {})
         except ValidationError as exc:
+            summary, safe_details = _format_validation_errors(exc)
             return (
                 False,
                 {
-                    "error": f"Invalid arguments for '{tool_name}'.",
-                    "details": exc.errors(include_url=False),
+                    "error": f"Invalid arguments for '{tool_name}': {summary}",
+                    "details": safe_details,
                 },
             )
 

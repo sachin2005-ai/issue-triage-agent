@@ -255,7 +255,9 @@ class TestIssueTriageAgent:
             "503 UNAVAILABLE with key AIzaFakeSecretKey1234567890123456"
         )
 
-        agent = IssueTriageAgent(_settings(), gh, db, genai_client=fake_genai)
+        agent = IssueTriageAgent(
+            _settings(), gh, db, genai_client=fake_genai, sleep_fn=lambda _: None
+        )
         out = agent.triage_issue(1)
 
         assert out.result.status == "error"
@@ -267,3 +269,184 @@ class TestIssueTriageAgent:
         assert "Error:" in printed
         assert "503 UNAVAILABLE" in printed
         assert "AIzaFakeSecretKey" not in printed
+
+    def test_retries_on_503_then_succeeds(self, tmp_path: Path) -> None:
+        gh = _mock_github()
+        db = TriageDatabase(tmp_path / "retry_ok.db")
+        fake_genai = MagicMock()
+        fake_genai.models.generate_content.side_effect = [
+            RuntimeError("503 UNAVAILABLE: temporary spike"),
+            RuntimeError("429 RESOURCE_EXHAUSTED: rate limited"),
+            _fake_response(text="Recovered after retries."),
+        ]
+        sleeps: list[float] = []
+
+        agent = IssueTriageAgent(
+            _settings(),
+            gh,
+            db,
+            genai_client=fake_genai,
+            max_retries=3,
+            retry_base_delay=0.5,
+            sleep_fn=sleeps.append,
+        )
+        out = agent.triage_issue(7)
+
+        assert out.result.status == "completed"
+        assert fake_genai.models.generate_content.call_count == 3
+        assert sleeps == [0.5, 1.0]
+        assert out.model_summary == "Recovered after retries."
+
+    def test_stops_after_max_three_retries_on_429(self, tmp_path: Path) -> None:
+        gh = _mock_github()
+        db = TriageDatabase(tmp_path / "retry_fail.db")
+        fake_genai = MagicMock()
+        fake_genai.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
+        sleeps: list[float] = []
+
+        agent = IssueTriageAgent(
+            _settings(),
+            gh,
+            db,
+            genai_client=fake_genai,
+            max_retries=3,
+            retry_base_delay=1.0,
+            sleep_fn=sleeps.append,
+        )
+        out = agent.triage_issue(7)
+
+        assert out.result.status == "error"
+        # 1 initial call + 3 retries = 4 total calls
+        assert fake_genai.models.generate_content.call_count == 4
+        assert sleeps == [1.0, 2.0, 4.0]
+        assert "429" in out.error_message
+
+    def test_does_not_retry_non_retryable_error(self, tmp_path: Path) -> None:
+        gh = _mock_github()
+        db = TriageDatabase(tmp_path / "no_retry.db")
+        fake_genai = MagicMock()
+        fake_genai.models.generate_content.side_effect = RuntimeError("400 INVALID_ARGUMENT")
+        sleeps: list[float] = []
+
+        agent = IssueTriageAgent(
+            _settings(),
+            gh,
+            db,
+            genai_client=fake_genai,
+            max_retries=3,
+            sleep_fn=sleeps.append,
+        )
+        out = agent.triage_issue(7)
+
+        assert out.result.status == "error"
+        assert fake_genai.models.generate_content.call_count == 1
+        assert sleeps == []
+
+    def test_read_issue_404_surfaces_error_and_model_reason(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from src.cli import _print_result
+        from src.github_client import GitHubClientError
+
+        gh = _mock_github()
+        gh.read_issue.side_effect = GitHubClientError("GitHub API error (404): Not Found")
+        db = TriageDatabase(tmp_path / "notfound.db")
+        fake_genai = MagicMock()
+        fake_genai.models.generate_content.side_effect = [
+            _fake_response(calls=[("read_issue", {"issue_number": 99})]),
+            _fake_response(text="Could not triage because issue #99 returned 404 Not Found."),
+        ]
+
+        agent = IssueTriageAgent(_settings(), gh, db, genai_client=fake_genai)
+        out = agent.triage_issue(99)
+
+        assert out.result.status == "error"
+        assert "404" in out.error_message
+        assert "404 Not Found" in out.result.rationale
+        assert out.suggestion_id is None
+
+        _print_result(out)
+        printed = capsys.readouterr().out
+        assert "Error:" in printed
+        assert "404" in printed
+        assert "Rationale:" in printed
+
+    def test_validation_value_error_is_json_serializable_and_model_recovers(
+        self, tmp_path: Path
+    ) -> None:
+        import json
+
+        gh = _mock_github()
+        db = TriageDatabase(tmp_path / "val_err.db")
+
+        # Directly check ToolExecutor produces JSON-safe plain-text error details.
+        executor = ToolExecutor(gh, allow_writes=False, approved=False)
+        ok, payload = executor.execute(
+            "suggest_labels_and_priority",
+            {
+                "issue_number": 7,
+                "labels": ["crash"],
+                "priority": "high",
+                "rationale": "App crashes on launch.",
+            },
+        )
+        assert ok is False
+        serialized = json.dumps(payload)
+        assert "crash" in serialized
+        assert "Choose from:" in payload["error"]
+
+        # Full agent loop: model gets ValueError from validator, reads message, retries validly.
+        fake_genai = MagicMock()
+        fake_genai.models.generate_content.side_effect = [
+            _fake_response(
+                calls=[
+                    (
+                        "suggest_labels_and_priority",
+                        {
+                            "issue_number": 7,
+                            "labels": ["crash"],
+                            "priority": "high",
+                            "rationale": "App crashes on login.",
+                        },
+                    )
+                ]
+            ),
+            _fake_response(
+                calls=[
+                    (
+                        "suggest_labels_and_priority",
+                        {
+                            "issue_number": 7,
+                            "labels": ["bug"],
+                            "priority": "high",
+                            "rationale": "App crashes on login.",
+                        },
+                    )
+                ]
+            ),
+            _fake_response(text="Updated label after reading validation error."),
+        ]
+
+        agent = IssueTriageAgent(_settings(), gh, db, genai_client=fake_genai)
+        out = agent.triage_issue(7)
+
+        assert out.result.status == "completed"
+        assert out.result.labels == ["bug"]
+        assert out.result.priority.value == "high"
+        calls = db.get_tool_calls(out.run_id)
+        assert len(calls) == 2
+        assert calls[0]["success"] is False
+        assert "crash" in calls[0]["result"]["error"]
+        assert calls[1]["success"] is True
+
+        # Defense-in-depth: db.log_tool_call also handles raw ValueError objects cleanly.
+        row_id = db.log_tool_call(
+            run_id=out.run_id,
+            step_number=3,
+            tool_name="suggest_labels_and_priority",
+            arguments={"issue_number": 7},
+            result={"ctx": {"error": ValueError("bad label")}},
+            success=False,
+            latency_ms=1.0,
+        )
+        assert row_id >= 1

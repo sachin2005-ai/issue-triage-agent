@@ -126,8 +126,8 @@ class TriageDatabase:
         latency_ms: float,
     ) -> int:
         """Log one tool call with redacted arguments and results."""
-        args_json = json.dumps(redact_obj(arguments), ensure_ascii=False)
-        result_json = json.dumps(redact_obj(result), ensure_ascii=False)
+        args_json = json.dumps(redact_obj(arguments), ensure_ascii=False, default=str)
+        result_json = json.dumps(redact_obj(result), ensure_ascii=False, default=str)
         with self._connect() as conn:
             cursor = conn.execute(
                 """

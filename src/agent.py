@@ -52,6 +52,20 @@ class AgentRunOutput:
     latency_ms: float
     dry_run: bool
     error_message: str = ""
+    model_summary: str = ""
+
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    """Return True for transient Gemini 429 (rate limit) or 503 (unavailable) errors."""
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if val in (429, 503):
+            return True
+    text = str(exc).upper()
+    return any(
+        marker in text
+        for marker in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")
+    )
 
 
 def _extract_tokens(response: Any) -> tuple[int, int]:
@@ -92,11 +106,17 @@ class IssueTriageAgent:
         *,
         genai_client: Any | None = None,
         allow_writes: bool = False,
+        max_retries: int = 3,
+        retry_base_delay: float = 1.0,
+        sleep_fn: Any = time.sleep,
     ) -> None:
         self.settings = settings
         self.github = github_client
         self.db = db
         self.max_steps = min(max(1, settings.max_steps), HARD_MAX_STEPS)
+        self.max_retries = max(0, min(int(max_retries), 3))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
+        self._sleep = sleep_fn
         # Autonomous triage runs NEVER apply writes unless explicitly constructed otherwise.
         self.tool_executor = ToolExecutor(
             github_client,
@@ -113,6 +133,23 @@ class IssueTriageAgent:
                     "GEMINI_API_KEY is missing or still set to the placeholder value in .env."
                 )
             self._genai = genai.Client(api_key=settings.gemini_api_key)
+
+    def _generate_with_retry(self, contents: list[Any], config: types.GenerateContentConfig) -> Any:
+        """Call Gemini generate_content with retry (max 3 retries) for 429 and 503 errors."""
+        attempt = 0
+        while True:
+            try:
+                return self._genai.models.generate_content(
+                    model=self.settings.gemini_model,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                if attempt >= self.max_retries or not _is_retryable_gemini_error(exc):
+                    raise
+                delay = self.retry_base_delay * (2 ** attempt)
+                attempt += 1
+                self._sleep(delay)
 
     def _build_config(self) -> types.GenerateContentConfig:
         return types.GenerateContentConfig(
@@ -144,6 +181,9 @@ class IssueTriageAgent:
         steps_used = 0
         status = "completed"
         error_message = ""
+        model_summary = ""
+        read_issue_error = ""
+        config = self._build_config()
         contents: list[Any] = [
             types.Content(
                 role="user",
@@ -163,17 +203,16 @@ class IssueTriageAgent:
         try:
             for step in range(1, self.max_steps + 1):
                 steps_used = step
-                response = self._genai.models.generate_content(
-                    model=self.settings.gemini_model,
-                    contents=contents,
-                    config=self._build_config(),
-                )
+                response = self._generate_with_retry(contents, config)
                 in_tok, out_tok = _extract_tokens(response)
                 input_tokens += in_tok
                 output_tokens += out_tok
 
                 function_calls = _extract_function_calls(response)
                 if not function_calls:
+                    raw_text = str(getattr(response, "text", "") or "").strip()
+                    if raw_text:
+                        model_summary = redact_secrets(" ".join(raw_text.split()))[:500]
                     status = "completed"
                     break
 
@@ -188,6 +227,9 @@ class IssueTriageAgent:
                     t0 = time.perf_counter()
                     success, result_payload = self.tool_executor.execute(call_name, call_args)
                     call_latency_ms = (time.perf_counter() - t0) * 1000.0
+
+                    if call_name == "read_issue" and not success and "error" in result_payload:
+                        read_issue_error = redact_secrets(str(result_payload["error"]))
 
                     self.db.log_tool_call(
                         run_id=run_id,
@@ -213,6 +255,15 @@ class IssueTriageAgent:
             status = "error"
             error_message = redact_secrets(str(exc))
 
+        # If reading the issue failed and the model made no suggestion, surface that clearly as an error.
+        if (
+            status == "completed"
+            and self.tool_executor.latest_suggestion is None
+            and read_issue_error
+        ):
+            status = "error"
+            error_message = read_issue_error
+
         total_latency_ms = (time.perf_counter() - start_time) * 1000.0
         self.db.finish_run(
             run_id=run_id,
@@ -224,7 +275,7 @@ class IssueTriageAgent:
             error_message=error_message,
         )
 
-        result = self._build_validated_result(issue_number, status)
+        result = self._build_validated_result(issue_number, status, model_summary=model_summary)
         suggestion_id: int | None = None
         if self.tool_executor.latest_suggestion is not None or self.tool_executor.latest_draft_comment:
             suggestion_id = self.db.save_suggestion(
@@ -248,13 +299,21 @@ class IssueTriageAgent:
             latency_ms=round(total_latency_ms, 2),
             dry_run=self.settings.dry_run,
             error_message=error_message,
+            model_summary=model_summary,
         )
 
-    def _build_validated_result(self, issue_number: int, status: str) -> TriageResult:
+    def _build_validated_result(
+        self,
+        issue_number: int,
+        status: str,
+        *,
+        model_summary: str = "",
+    ) -> TriageResult:
         """Assemble and validate the final TriageResult using Pydantic."""
         suggestion = self.tool_executor.latest_suggestion or {}
         draft = self.tool_executor.latest_draft_comment or ""
         safe_status = status if status in {"completed", "max_steps_reached", "error"} else "error"
+        rationale = suggestion.get("rationale") or model_summary
 
         try:
             return TriageResult(
@@ -262,7 +321,7 @@ class IssueTriageAgent:
                 labels=suggestion.get("labels") or ["needs-triage"],
                 priority=suggestion.get("priority") or Priority.MEDIUM,
                 duplicate_of=suggestion.get("duplicate_of"),
-                rationale=suggestion.get("rationale") or "",
+                rationale=rationale,
                 draft_comment=draft,
                 status=safe_status,  # type: ignore[arg-type]
                 needs_human_review=True,
