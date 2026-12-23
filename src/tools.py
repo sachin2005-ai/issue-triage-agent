@@ -7,6 +7,7 @@ from typing import Any
 from google.genai import types
 from pydantic import ValidationError
 
+from src.duplicate_search import issue_text_for_embedding
 from src.github_client import GitHubClient, GitHubClientError
 from src.schemas import (
     ALLOWED_LABELS,
@@ -204,12 +205,14 @@ class ToolExecutor:
         self.latest_suggestion: dict[str, Any] | None = None
         self.latest_draft_comment: str = ""
         self.last_issue_title: str = ""
+        self.last_issue_text: str = ""
 
     def reset_run_state(self) -> None:
         """Clear per-issue suggestion state before starting a new triage run."""
         self.latest_suggestion = None
         self.latest_draft_comment = ""
         self.last_issue_title = ""
+        self.last_issue_text = ""
 
     def execute(self, tool_name: str, raw_args: dict[str, Any] | None) -> tuple[bool, dict[str, Any]]:
         """Validate and run one tool call. Returns (success, result_dict)."""
@@ -258,6 +261,10 @@ class ToolExecutor:
         if tool_name == "read_issue":
             issue = self.github.read_issue(args.issue_number)
             self.last_issue_title = str(issue.get("title", ""))
+            self.last_issue_text = issue_text_for_embedding(
+                str(issue.get("title", "")),
+                str(issue.get("body", "")),
+            )
             wrapped_comments = [
                 {
                     "author": c["author"],
@@ -282,19 +289,23 @@ class ToolExecutor:
                 args.query,
                 exclude_issue_number=args.exclude_issue_number,
                 max_results=args.max_results,
+                query_text=self.last_issue_text,
             )
-            return {
-                "matches": [
-                    {
-                        "number": m["number"],
-                        "state": m["state"],
-                        "labels": m["labels"],
-                        "html_url": m["html_url"],
-                        "title": wrap_untrusted_data(f"issue#{m['number']}_title", m["title"], max_chars=300),
-                    }
-                    for m in matches
-                ]
-            }
+            formatted_matches: list[dict[str, Any]] = []
+            for m in matches:
+                entry: dict[str, Any] = {
+                    "number": m["number"],
+                    "state": m["state"],
+                    "labels": m["labels"],
+                    "html_url": m["html_url"],
+                    "title": wrap_untrusted_data(f"issue#{m['number']}_title", m["title"], max_chars=300),
+                }
+                if "match_source" in m:
+                    entry["match_source"] = m["match_source"]
+                if "similarity_score" in m:
+                    entry["similarity_score"] = m["similarity_score"]
+                formatted_matches.append(entry)
+            return {"matches": formatted_matches}
 
         if tool_name == "list_repo_files":
             entries = self.github.list_repo_files(args.path)

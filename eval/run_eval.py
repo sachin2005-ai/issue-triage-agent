@@ -19,6 +19,14 @@ from typing import Any
 from src.agent import IssueTriageAgent
 from src.config import Settings, load_settings
 from src.db import TriageDatabase
+from src.duplicate_search import (
+    DEFAULT_EMBEDDING_CACHE_PATH,
+    EmbeddingCache,
+    GeminiEmbedder,
+    issue_text_for_embedding,
+    keyword_match_candidates,
+    rank_duplicate_candidates,
+)
 from src.security import SecurityError, assert_safe_repo_path, is_sensitive_path, redact_secrets
 
 DEFAULT_DATASET_PATH = Path("eval/dataset.json")
@@ -35,6 +43,7 @@ class EvalGitHubClient:
         repo: str = "eval/offline-repo",
         *,
         existing_issues_pool: list[dict[str, Any]] | None = None,
+        embedder: Any | None = None,
     ) -> None:
         self.repo = repo
         self.dry_run = True
@@ -46,6 +55,7 @@ class EvalGitHubClient:
             else list(case.get("existing_issues", []))
         )
         self._files: dict[str, str] = dict(case.get("repo_files", {}))
+        self.embedder = embedder
 
     def read_issue(self, issue_number: int) -> dict[str, Any]:
         if int(issue_number) != int(self._issue["number"]):
@@ -67,31 +77,39 @@ class EvalGitHubClient:
         *,
         exclude_issue_number: int | None = None,
         max_results: int = 5,
+        query_text: str = "",
     ) -> list[dict[str, Any]]:
-        terms = [t.lower() for t in query.split() if len(t) >= 2]
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for item in self._existing:
-            num = int(item["number"])
-            if exclude_issue_number is not None and num == exclude_issue_number:
-                continue
-            title = str(item.get("title", ""))
-            title_lower = title.lower()
-            score = sum(1 for t in terms if t in title_lower)
-            if score > 0 or not terms:
-                scored.append(
-                    (
-                        score,
-                        {
-                            "number": num,
-                            "title": redact_secrets(title),
-                            "state": str(item.get("state", "open")),
-                            "labels": list(item.get("labels", [])),
-                            "html_url": f"https://example.invalid/{self.repo}/issues/{num}",
-                        },
-                    )
-                )
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [item for _, item in scored[:max_results]]
+        safe_limit = max(1, min(max_results, 10))
+        keyword_hits = keyword_match_candidates(
+            query,
+            self._existing,
+            exclude_issue_number=exclude_issue_number,
+            max_results=safe_limit,
+        )
+        if self.embedder is None:
+            return [
+                {
+                    "number": int(item["number"]),
+                    "title": redact_secrets(str(item.get("title", ""))),
+                    "state": str(item.get("state", "open")),
+                    "labels": list(item.get("labels", [])),
+                    "html_url": f"https://example.invalid/{self.repo}/issues/{item['number']}",
+                }
+                for item in keyword_hits
+            ]
+
+        semantic_query = query_text.strip() or issue_text_for_embedding(
+            str(self._issue.get("title", "")),
+            str(self._issue.get("body", "")),
+        )
+        return rank_duplicate_candidates(
+            semantic_query,
+            self._existing,
+            keyword_matches=keyword_hits,
+            embedder=self.embedder,
+            exclude_issue_number=exclude_issue_number,
+            top_k_semantic=5,
+        )
 
     def list_repo_files(self, path: str = "") -> list[dict[str, Any]]:
         safe_prefix = assert_safe_repo_path(path, allow_empty=True)
@@ -346,6 +364,7 @@ def run_evaluation(
     retry_errors: bool = False,
     limit: int | None = None,
     genai_client: Any | None = None,
+    embedder: Any | None = None,
     sleep_fn: Any = time.sleep,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run the agent across dataset cases with delay and resume support."""
@@ -359,6 +378,15 @@ def run_evaluation(
 
     db = TriageDatabase(db_path)
     safe_settings = replace(settings, github_repo="eval/offline-repo", dry_run=True)
+
+    # Share one cached GeminiEmbedder across the whole eval run (only when not mocked out).
+    active_embedder = embedder
+    if active_embedder is None and genai_client is None and safe_settings.has_gemini_key():
+        active_embedder = GeminiEmbedder(
+            api_key=safe_settings.gemini_api_key,
+            model=safe_settings.gemini_embedding_model,
+            cache=EmbeddingCache(DEFAULT_EMBEDDING_CACHE_PATH),
+        )
 
     # Every holdout case searches one shared pool of existing issues from dataset.json + holdout.json.
     shared_pool: list[dict[str, Any]] | None = None
@@ -382,6 +410,7 @@ def run_evaluation(
             case,
             repo=safe_settings.github_repo,
             existing_issues_pool=shared_pool,
+            embedder=active_embedder,
         )
         agent = IssueTriageAgent(
             safe_settings,

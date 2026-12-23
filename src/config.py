@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 HARD_MAX_STEPS = 8
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_DATABASE_PATH = "data/triage.db"
 
 
@@ -61,6 +62,7 @@ class Settings:
 
     github_repo: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_embedding_model: str = DEFAULT_GEMINI_EMBEDDING_MODEL
     dry_run: bool = True
     max_steps: int = HARD_MAX_STEPS
     database_path: Path = Path(DEFAULT_DATABASE_PATH)
@@ -94,11 +96,16 @@ def load_settings(env_path: str | Path | None = None, override: bool = False) ->
         repo_raw = validate_repo_format(repo_raw)
 
     model_raw = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    embed_model_raw = (
+        os.getenv("GEMINI_EMBEDDING_MODEL", DEFAULT_GEMINI_EMBEDDING_MODEL).strip()
+        or DEFAULT_GEMINI_EMBEDDING_MODEL
+    )
     db_raw = os.getenv("DATABASE_PATH", DEFAULT_DATABASE_PATH).strip() or DEFAULT_DATABASE_PATH
 
     return Settings(
         github_repo=repo_raw,
         gemini_model=model_raw,
+        gemini_embedding_model=embed_model_raw,
         dry_run=_parse_bool(os.getenv("DRY_RUN"), default=True),
         max_steps=_parse_max_steps(os.getenv("MAX_STEPS")),
         database_path=Path(db_raw),

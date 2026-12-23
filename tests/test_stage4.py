@@ -71,7 +71,9 @@ class TestDatasetAndSafety:
         assert len(pool) == 16
         assert len({int(item["number"]) for item in pool}) == 16
         client = EvalGitHubClient(cases[0], existing_issues_pool=pool)
-        assert len(client.search_duplicates("")) >= 5
+        assert len(client._existing) == 16
+        assert any(m["number"] == 81 for m in client.search_duplicates("FastAPI"))
+        assert any(m["number"] == 42 for m in client.search_duplicates("CSV"))
 
     def test_eval_github_client_never_writes_or_reads_secrets(self) -> None:
         case = {

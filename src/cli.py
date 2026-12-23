@@ -8,6 +8,7 @@ from dataclasses import replace
 from src.agent import IssueTriageAgent
 from src.config import load_settings
 from src.db import TriageDatabase
+from src.duplicate_search import GeminiEmbedder
 from src.github_client import GitHubClient
 from src.security import redact_secrets
 
@@ -60,7 +61,13 @@ def main(argv: list[str] | None = None) -> int:
     # CLI always forces dry_run=True so nothing is accidentally written to GitHub from the terminal.
     safe_settings = replace(settings, dry_run=True)
 
-    github = GitHubClient(safe_settings)
+    embedder = None
+    if not args.list_open and safe_settings.has_gemini_key():
+        embedder = GeminiEmbedder(
+            api_key=safe_settings.gemini_api_key,
+            model=safe_settings.gemini_embedding_model,
+        )
+    github = GitHubClient(safe_settings, embedder=embedder)
 
     if args.list_open:
         issues = github.fetch_open_issues(limit=20)

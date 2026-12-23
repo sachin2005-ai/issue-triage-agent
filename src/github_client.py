@@ -9,6 +9,7 @@ from urllib.parse import quote
 import requests
 
 from src.config import Settings, validate_repo_format
+from src.duplicate_search import rank_duplicate_candidates
 from src.security import (
     SecurityError,
     assert_repo_allowed,
@@ -40,12 +41,14 @@ class GitHubClient:
         settings: Settings,
         session: requests.Session | None = None,
         timeout: int = REQUEST_TIMEOUT_SECONDS,
+        embedder: Any | None = None,
     ) -> None:
         self.repo = validate_repo_format(settings.require_github_repo())
         self.dry_run = settings.dry_run
         self._token = settings.github_token.strip() if settings.has_github_token() else ""
         self._timeout = timeout
         self.session = session or requests.Session()
+        self.embedder = embedder
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -159,6 +162,29 @@ class GitHubClient:
             "comments": comments,
         }
 
+    def _fetch_repo_issue_candidates(self, target_repo: str, limit: int = 100) -> list[dict[str, Any]]:
+        """Fetch existing issues (open & closed, excluding PRs) inside the configured repo for ranking."""
+        data = self._request(
+            "GET",
+            f"/repos/{target_repo}/issues",
+            params={"state": "all", "per_page": max(1, min(limit, 100)), "sort": "updated", "direction": "desc"},
+        )
+        candidates: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict) or "pull_request" in item:
+                continue
+            candidates.append(
+                {
+                    "number": int(item["number"]),
+                    "title": redact_secrets(str(item.get("title", ""))),
+                    "body": redact_secrets(str(item.get("body") or "")),
+                    "state": str(item.get("state", "open")),
+                    "labels": [str(lbl["name"]) for lbl in item.get("labels", []) if isinstance(lbl, dict)],
+                    "html_url": str(item.get("html_url", "")),
+                }
+            )
+        return candidates
+
     def search_duplicates(
         self,
         query: str,
@@ -166,38 +192,52 @@ class GitHubClient:
         exclude_issue_number: int | None = None,
         max_results: int = 5,
         repo: str | None = None,
+        query_text: str = "",
     ) -> list[dict[str, Any]]:
-        """Search issues inside the configured repository only."""
+        """Search issues inside the configured repo using keyword search + embedding ranking."""
         target_repo = self._check_repo(repo)
         cleaned_query = query.strip()
-        if not cleaned_query:
+        if not cleaned_query and not query_text.strip():
             return []
 
         safe_limit = max(1, min(max_results, 10))
-        scoped_query = f"repo:{target_repo} is:issue {cleaned_query}"
-        data = self._request(
-            "GET",
-            "/search/issues",
-            params={"q": scoped_query, "per_page": safe_limit + 1},
-        )
-
-        matches: list[dict[str, Any]] = []
-        for item in data.get("items", []):
-            num = int(item["number"])
-            if exclude_issue_number is not None and num == exclude_issue_number:
-                continue
-            matches.append(
-                {
-                    "number": num,
-                    "title": redact_secrets(str(item.get("title", ""))),
-                    "state": str(item.get("state", "")),
-                    "labels": [str(lbl["name"]) for lbl in item.get("labels", []) if isinstance(lbl, dict)],
-                    "html_url": str(item.get("html_url", "")),
-                }
+        keyword_matches: list[dict[str, Any]] = []
+        if cleaned_query:
+            scoped_query = f"repo:{target_repo} is:issue {cleaned_query}"
+            data = self._request(
+                "GET",
+                "/search/issues",
+                params={"q": scoped_query, "per_page": safe_limit + 1},
             )
-            if len(matches) >= safe_limit:
-                break
-        return matches
+            for item in data.get("items", []):
+                num = int(item["number"])
+                if exclude_issue_number is not None and num == exclude_issue_number:
+                    continue
+                keyword_matches.append(
+                    {
+                        "number": num,
+                        "title": redact_secrets(str(item.get("title", ""))),
+                        "state": str(item.get("state", "")),
+                        "labels": [str(lbl["name"]) for lbl in item.get("labels", []) if isinstance(lbl, dict)],
+                        "html_url": str(item.get("html_url", "")),
+                    }
+                )
+                if len(keyword_matches) >= safe_limit:
+                    break
+
+        if self.embedder is None:
+            return keyword_matches
+
+        candidates = self._fetch_repo_issue_candidates(target_repo)
+        semantic_query = query_text.strip() or cleaned_query
+        return rank_duplicate_candidates(
+            semantic_query,
+            candidates,
+            keyword_matches=keyword_matches,
+            embedder=self.embedder,
+            exclude_issue_number=exclude_issue_number,
+            top_k_semantic=5,
+        )
 
     def list_repo_files(self, path: str = "", repo: str | None = None) -> list[dict[str, Any]]:
         """List files/folders inside the configured repo, hiding sensitive files."""
