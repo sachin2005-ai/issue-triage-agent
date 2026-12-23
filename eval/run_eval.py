@@ -29,12 +29,22 @@ DEFAULT_EVAL_DB_PATH = Path("data/eval_triage.db")
 class EvalGitHubClient:
     """In-memory fake GitHub client fed by one dataset case. NEVER calls GitHub or writes."""
 
-    def __init__(self, case: dict[str, Any], repo: str = "eval/offline-repo") -> None:
+    def __init__(
+        self,
+        case: dict[str, Any],
+        repo: str = "eval/offline-repo",
+        *,
+        existing_issues_pool: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.repo = repo
         self.dry_run = True
         self._case = case
         self._issue = case["issue"]
-        self._existing = list(case.get("existing_issues", []))
+        self._existing = (
+            list(existing_issues_pool)
+            if existing_issues_pool is not None
+            else list(case.get("existing_issues", []))
+        )
         self._files: dict[str, str] = dict(case.get("repo_files", {}))
 
     def read_issue(self, issue_number: int) -> dict[str, Any]:
@@ -137,6 +147,26 @@ def load_dataset(dataset_path: Path) -> list[dict[str, Any]]:
             if required not in case:
                 raise ValueError(f"Case {case_id!r} is missing required field {required!r}.")
     return cases
+
+
+def build_shared_existing_issues_pool(dataset_paths: list[Path]) -> list[dict[str, Any]]:
+    """Combine existing_issues across multiple datasets and verify no issue numbers clash."""
+    pool: list[dict[str, Any]] = []
+    seen_numbers: dict[int, str] = {}
+    for path in dataset_paths:
+        if not path.exists():
+            continue
+        for case in load_dataset(path):
+            for item in case.get("existing_issues", []):
+                num = int(item["number"])
+                if num in seen_numbers:
+                    raise ValueError(
+                        f"Clashing existing issue number #{num} between "
+                        f"{seen_numbers[num]} and {case['id']} ({path})."
+                    )
+                seen_numbers[num] = case["id"]
+                pool.append(dict(item))
+    return pool
 
 
 def load_existing_results(results_path: Path) -> dict[str, dict[str, Any]]:
@@ -330,6 +360,12 @@ def run_evaluation(
     db = TriageDatabase(db_path)
     safe_settings = replace(settings, github_repo="eval/offline-repo", dry_run=True)
 
+    # Every holdout case searches one shared pool of existing issues from dataset.json + holdout.json.
+    shared_pool: list[dict[str, Any]] | None = None
+    if dataset_path.name == "holdout.json":
+        shared_pool = build_shared_existing_issues_pool([DEFAULT_DATASET_PATH, dataset_path])
+        print(f"Using shared duplicate-search pool: {len(shared_pool)} existing issues.")
+
     pending_cases: list[dict[str, Any]] = []
     for case in cases:
         prev = existing.get(case["id"])
@@ -342,7 +378,11 @@ def run_evaluation(
         if idx > 0 and delay_seconds > 0:
             sleep_fn(delay_seconds)
 
-        fake_gh = EvalGitHubClient(case, repo=safe_settings.github_repo)
+        fake_gh = EvalGitHubClient(
+            case,
+            repo=safe_settings.github_repo,
+            existing_issues_pool=shared_pool,
+        )
         agent = IssueTriageAgent(
             safe_settings,
             fake_gh,  # type: ignore[arg-type]
@@ -381,12 +421,29 @@ def run_evaluation(
     return metrics, final_records
 
 
+def _default_results_path(dataset_path: Path) -> Path:
+    """Choose a separate JSONL results file automatically for non-default datasets."""
+    if dataset_path.name == DEFAULT_DATASET_PATH.name:
+        return DEFAULT_RESULTS_PATH
+    return Path("data") / f"eval_{dataset_path.stem}_results.jsonl"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run offline evaluation for issue-triage-agent (never writes to GitHub)."
     )
-    parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
-    parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS_PATH)
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=DEFAULT_DATASET_PATH,
+        help="Path to evaluation dataset JSON (e.g., eval/holdout.json).",
+    )
+    parser.add_argument(
+        "--results",
+        type=Path,
+        default=None,
+        help="Path to save JSONL results. Defaults to a separate file per dataset under data/.",
+    )
     parser.add_argument("--db", type=Path, default=DEFAULT_EVAL_DB_PATH)
     parser.add_argument("--delay", type=float, default=2.0, help="Seconds to wait between cases.")
     parser.add_argument("--limit", type=int, default=None, help="Optional max number of cases to run.")
@@ -394,10 +451,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retry-errors", action="store_true", help="With --resume, re-run errored cases.")
     args = parser.parse_args(argv)
 
+    results_path = args.results or _default_results_path(args.dataset)
     settings = load_settings()
     metrics, records = run_evaluation(
         dataset_path=args.dataset,
-        results_path=args.results,
+        results_path=results_path,
         db_path=args.db,
         settings=settings,
         delay_seconds=max(0.0, args.delay),
@@ -406,7 +464,7 @@ def main(argv: list[str] | None = None) -> int:
         limit=args.limit,
     )
     print_summary(metrics, records)
-    print(f"\nSaved per-case results to: {args.results}")
+    print(f"\nSaved per-case results to: {results_path}")
     return 0
 
 

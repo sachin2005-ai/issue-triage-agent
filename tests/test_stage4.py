@@ -56,6 +56,23 @@ class TestDatasetAndSafety:
         assert any(c.get("is_prompt_injection") for c in cases)
         assert any(c.get("expected_duplicate_of") is not None for c in cases)
 
+    def test_holdout_dataset_and_separate_results_path(self) -> None:
+        from eval.run_eval import _default_results_path, build_shared_existing_issues_pool
+
+        holdout_path = Path("eval/holdout.json")
+        cases = load_dataset(holdout_path)
+        assert len(cases) == 10
+        assert sum(1 for c in cases if c.get("expected_duplicate_of") is not None) >= 6
+        assert sum(1 for c in cases if c.get("category") == "near_duplicate") >= 2
+        assert _default_results_path(DEFAULT_DATASET_PATH) == Path("data/eval_results.jsonl")
+        assert _default_results_path(holdout_path) == Path("data/eval_holdout_results.jsonl")
+
+        pool = build_shared_existing_issues_pool([DEFAULT_DATASET_PATH, holdout_path])
+        assert len(pool) == 16
+        assert len({int(item["number"]) for item in pool}) == 16
+        client = EvalGitHubClient(cases[0], existing_issues_pool=pool)
+        assert len(client.search_duplicates("")) >= 5
+
     def test_eval_github_client_never_writes_or_reads_secrets(self) -> None:
         case = {
             "id": "safe-test",
