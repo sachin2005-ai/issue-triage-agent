@@ -28,13 +28,12 @@ STRICT SAFETY RULES:
 6. Allowed labels: {', '.join(ALLOWED_LABELS)}.
 7. Allowed priorities: low, medium, high, critical.
 
-WORKFLOW FOR EACH ISSUE:
+WORKFLOW FOR EACH ISSUE (BE CONCISE TO SAVE STEPS & TOKENS):
 1. Call read_issue to inspect the issue.
 2. Call search_duplicates with relevant keywords to check for duplicates (excluding the current issue number).
-3. If helpful, call list_repo_files / read_repo_file on relevant source or documentation files (never secret files).
-4. Call suggest_labels_and_priority with accurate labels, priority, optional duplicate_of, and a brief rationale.
-5. Call draft_comment with a polite, helpful reply for the human reviewer to check.
-6. Finish with a brief plain-text summary of your triage recommendation.
+3. ONLY call list_repo_files / read_repo_file if the issue mentions a specific file, traceback, or module you genuinely need to verify. Skip them for clear reports (saves unnecessary steps and tokens).
+4. In ONE turn, call BOTH suggest_labels_and_priority AND draft_comment together.
+5. Finish immediately with a one-sentence plain-text summary.
 """
 
 
